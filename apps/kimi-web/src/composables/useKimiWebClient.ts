@@ -16,7 +16,7 @@ import {
 import { mergeWorkspaces } from '../lib/mergeWorkspaces';
 import { workspaceRootKey } from '../lib/rootKey';
 import { mergeSnapshotMessages } from '../lib/snapshotMessages';
-import { mergeSnapshotSubagents } from '../lib/taskMerge';
+import { isLiveForegroundSubagent, mergeSnapshotSubagents } from '../lib/taskMerge';
 import { createCoalescedAsyncRunner } from '../lib/snapshotSync';
 import {
   loadUnread,
@@ -961,6 +961,7 @@ function processEvent(appEvent: AppEvent, meta: KimiEventMeta): void {
       reason === 'cancelled' || reason === 'failed' || reason === 'blocked' ? 'aborted' : 'idle',
       wasMainTurnActive,
     );
+    requestSubagentReconcileIfNeeded(appEvent.sessionId);
   }
 
   if (
@@ -970,6 +971,11 @@ function processEvent(appEvent: AppEvent, meta: KimiEventMeta): void {
     meta.seq > prevSeq
   ) {
     clearWorkingFlags(appEvent.sessionId);
+    // Same lost-turn.ended fallback as above: the turn boundary is the moment
+    // a stale foreground subagent row must be reconciled, so the quiet signal
+    // requests the same authoritative snapshot. The normal path already
+    // cleared turnActiveBySession, so this never double-fires after it.
+    requestSubagentReconcileIfNeeded(appEvent.sessionId);
   }
 
   // A prompt that never produced a turn gets no turn.ended and no session
@@ -1419,7 +1425,8 @@ async function syncSessionFromSnapshot(sessionId: string): Promise<SyncSessionRe
     // Seed the live subagent roster so swarm cards survive a page refresh
     // (their member rows otherwise only exist from non-replayed WS events).
     // loadTasksForSession's keepLiveSubagents preserves these across REST
-    // reloads; the roster stays authoritative until then.
+    // reloads. A present roster is authoritative for live foreground rows;
+    // older servers omit it, while an empty roster clears stale rows.
     rawState.tasksBySession = {
       ...rawState.tasksBySession,
       [sessionId]: mergeSnapshotSubagents(
@@ -1515,6 +1522,18 @@ async function syncSessionFromSnapshot(sessionId: string): Promise<SyncSessionRe
 }
 
 const snapshotSyncRunner = createCoalescedAsyncRunner(syncSessionFromSnapshot);
+
+/**
+ * Request an authoritative snapshot when a still-live foreground subagent row
+ * exists at a turn boundary — the moment such a row must converge. Called on
+ * the main turn.ended and on the quiet sessionWorkChanged fallback (the
+ * lost-turn.ended path); the roster then completes or removes the stale row.
+ */
+function requestSubagentReconcileIfNeeded(sessionId: string): void {
+  if ((rawState.tasksBySession[sessionId] ?? []).some(isLiveForegroundSubagent)) {
+    snapshotSyncRunner.request(sessionId);
+  }
+}
 
 function hasLoadedMessages(sessionId: string): boolean {
   return Object.prototype.hasOwnProperty.call(rawState.messagesBySession, sessionId);

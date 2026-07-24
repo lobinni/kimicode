@@ -580,3 +580,129 @@ describe('background subagent task registration', () => {
     ]);
   });
 });
+
+describe('subagent terminal stickiness', () => {
+  function spawnAndComplete(projector: ReturnType<typeof createAgentProjector>): void {
+    projector.project(
+      'subagent.spawned',
+      { subagentId: 'sub-1', description: 'Explore repo', runInBackground: false },
+      's1',
+    );
+    projector.project(
+      'subagent.completed',
+      { subagentId: 'sub-1', resultSummary: 'done' },
+      's1',
+    );
+  }
+
+  it('a late assistant.delta after completion keeps the row terminal', () => {
+    const projector = createAgentProjector();
+    spawnAndComplete(projector);
+
+    const events = projector.project('assistant.delta', { agentId: 'sub-1', delta: 'late' }, 's1');
+
+    // The progress chunk is still forwarded (it may be legitimate trailing
+    // output), but no running-stamped taskCreated may resurrect the row.
+    expect(events.filter((e) => e.type === 'taskCreated')).toEqual([]);
+    expect(events).toContainEqual(
+      expect.objectContaining({ type: 'taskProgress', taskId: 'sub-1', outputChunk: 'late' }),
+    );
+  });
+
+  it('a late tool.call.started after completion keeps the row terminal', () => {
+    const projector = createAgentProjector();
+    spawnAndComplete(projector);
+
+    const events = projector.project(
+      'tool.call.started',
+      { agentId: 'sub-1', turnId: 1, toolCallId: 'tc-1', name: 'Read', args: { path: '/x' } },
+      's1',
+    );
+
+    expect(events.filter((e) => e.type === 'taskCreated')).toEqual([]);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'taskProgress', taskId: 'sub-1' }));
+  });
+
+  it('an explicit subagent.started (resume) still re-opens a completed row', () => {
+    const projector = createAgentProjector();
+    spawnAndComplete(projector);
+
+    const resumed = projector.project('subagent.started', { subagentId: 'sub-1' }, 's1');
+    expect(resumed).toContainEqual(
+      expect.objectContaining({
+        type: 'taskCreated',
+        task: expect.objectContaining({ id: 'sub-1', status: 'running' }),
+      }),
+    );
+
+    // Progress during the resumed run is projected normally again.
+    const events = projector.project('assistant.delta', { agentId: 'sub-1', delta: 'again' }, 's1');
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: 'taskCreated',
+        task: expect.objectContaining({ id: 'sub-1', status: 'running' }),
+      }),
+    );
+  });
+
+  it('a roster seed after a resync reset keeps the terminal knowledge', () => {
+    const projector = createAgentProjector();
+    spawnAndComplete(projector);
+
+    // Resync/snapshot rebuild: the reset wipes subagentMeta; the snapshot's
+    // roster must restore it, or a late progress frame resurrects the row.
+    projector.reset('s1');
+    projector.seedSubagents('s1', [
+      {
+        id: 'sub-1',
+        sessionId: 's1',
+        kind: 'subagent',
+        description: 'Explore repo',
+        status: 'completed',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        subagentPhase: 'completed',
+      },
+    ]);
+
+    const events = projector.project('assistant.delta', { agentId: 'sub-1', delta: 'late' }, 's1');
+    expect(events.filter((e) => e.type === 'taskCreated')).toEqual([]);
+    expect(events).toContainEqual(
+      expect.objectContaining({ type: 'taskProgress', taskId: 'sub-1', outputChunk: 'late' }),
+    );
+  });
+
+  it('an omitted roster seed (older server) still keeps terminal knowledge across the reset', () => {
+    const projector = createAgentProjector();
+    spawnAndComplete(projector);
+    projector.reset('s1');
+    projector.seedSubagents('s1', undefined);
+
+    // The roster cannot re-seed terminal meta on an older server, so reset
+    // itself retains it: a late progress frame must not resurrect the row.
+    const events = projector.project('assistant.delta', { agentId: 'sub-1', delta: 'late' }, 's1');
+    expect(events.filter((e) => e.type === 'taskCreated')).toEqual([]);
+    expect(events).toContainEqual(
+      expect.objectContaining({ type: 'taskProgress', taskId: 'sub-1', outputChunk: 'late' }),
+    );
+  });
+
+  it('reset drops non-terminal subagent meta', () => {
+    const projector = createAgentProjector();
+    projector.project(
+      'subagent.spawned',
+      { subagentId: 'sub-1', description: 'Explore repo', runInBackground: false },
+      's1',
+    );
+
+    // A running entry is not retained — the roster or the live stream owns
+    // its re-creation, so progress projection starts from scratch.
+    projector.reset('s1');
+    const events = projector.project('assistant.delta', { agentId: 'sub-1', delta: 'live' }, 's1');
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: 'taskCreated',
+        task: expect.objectContaining({ id: 'sub-1', status: 'running' }),
+      }),
+    );
+  });
+});
