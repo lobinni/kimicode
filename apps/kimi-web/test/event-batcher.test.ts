@@ -746,9 +746,28 @@ describe('useKimiWebClient (resync integration)', () => {
       expect(assistantText()).toBe('seed');
       expect(handlers).toBeDefined();
 
-      const beforeResync = pendingDelta('before', 4, { seq: 11 });
+      handlers!.onEvent(
+        {
+          type: 'taskCreated',
+          sessionId,
+          task: {
+            id: 'agent-stale',
+            sessionId,
+            kind: 'subagent',
+            description: 'Finished while disconnected',
+            status: 'running',
+            busy: true,
+            createdAt: '2026-01-01T00:00:00.000Z',
+            subagentPhase: 'working',
+          },
+        },
+        { sessionId, seq: 11 },
+      );
+      expect(client.activeAppTasks.value.map((task) => task.id)).toEqual(['agent-stale']);
+
+      const beforeResync = pendingDelta('before', 4, { seq: 12 });
       handlers!.onEvent(beforeResync.appEvent, beforeResync.meta);
-      handlers!.onResync(sessionId, 11, 'epoch-2');
+      handlers!.onResync(sessionId, 12, 'epoch-2');
 
       // onResync synchronously drains pre-resync text onto the old state.
       expect(assistantText()).toBe('seedbefore');
@@ -756,11 +775,12 @@ describe('useKimiWebClient (resync integration)', () => {
 
       // A frame can race the REST request. The second flush must consume it on
       // the old state before the authoritative snapshot replaces that state.
-      const duringSnapshot = pendingDelta('old', 10, { seq: 12 });
+      const duringSnapshot = pendingDelta('old', 10, { seq: 13 });
       handlers!.onEvent(duringSnapshot.appEvent, duringSnapshot.meta);
       resolveAuthoritativeSnapshot(authoritativeSnapshot);
       await snapshotApplied;
       expect(assistantText()).toBe('snapshot');
+      expect(client.activeAppTasks.value).toEqual([]);
 
       const live = pendingDelta(' live', 8, { seq: 21 });
       handlers!.onEvent(live.appEvent, live.meta);
@@ -772,6 +792,265 @@ describe('useKimiWebClient (resync integration)', () => {
       expect(assistantText()).toBe('snapshot live');
     } finally {
       connection.close();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  /**
+   * Shared harness for the turn-boundary subagent reconcile tests: a loaded
+   * session whose every further getSessionSnapshot call is handed to the test.
+   */
+  async function setupReconcileHarness() {
+    vi.stubGlobal('WebSocket', class {});
+    // The client module is a singleton (eventConn, rawState); earlier tests in
+    // this file already imported it. Reset so each harness gets fresh state
+    // and its own connectEvents handlers.
+    vi.resetModules();
+
+    const sessionId = 'session-1';
+    const session: AppSession = {
+      id: sessionId,
+      title: 'Session',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      status: 'running',
+      archived: false,
+      currentPromptId: 'prompt-1',
+      cwd: '/workspace',
+      model: 'model-1',
+      usage: {
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
+        totalCostUsd: 0,
+        contextTokens: 0,
+        contextLimit: 0,
+        turnCount: 1,
+      },
+      messageCount: 1,
+      lastSeq: 10,
+      workspaceId: 'workspace-1',
+    };
+    const snapshot: AppSessionSnapshot = {
+      asOfSeq: 10,
+      epoch: 'epoch-1',
+      session,
+      messages: [
+        {
+          id: 'message-1',
+          sessionId,
+          role: 'assistant',
+          content: [{ type: 'text', text: 'seed' }],
+          createdAt: '2026-01-01T00:00:00.000Z',
+        },
+      ],
+      hasMoreMessages: false,
+      inFlightTurn: null,
+      subagents: [],
+      pendingApprovals: [],
+      pendingQuestions: [],
+    };
+
+    let handlers: KimiEventHandlers | undefined;
+    let resolveReconcileSnapshot!: (value: AppSessionSnapshot) => void;
+    const reconcileSnapshotResponse = new Promise<AppSessionSnapshot>((resolve) => {
+      resolveReconcileSnapshot = resolve;
+    });
+    let resolveReconcileRequested!: () => void;
+    const reconcileRequested = new Promise<void>((resolve) => {
+      resolveReconcileRequested = resolve;
+    });
+    let snapshotCalls = 0;
+    const getSessionSnapshot = vi.fn((_id: string) => {
+      snapshotCalls += 1;
+      if (snapshotCalls === 1) return Promise.resolve(snapshot);
+      resolveReconcileRequested();
+      return reconcileSnapshotResponse;
+    });
+    let resolveSeeded!: () => void;
+    const seeded = new Promise<void>((resolve) => {
+      resolveSeeded = resolve;
+    });
+    let seedCalls = 0;
+    const connection: KimiEventConnection = {
+      subscribe: vi.fn(),
+      unsubscribe: vi.fn(),
+      bindNextPromptId: vi.fn(),
+      seedSnapshot: vi.fn(() => {
+        seedCalls += 1;
+        if (seedCalls === 2) resolveSeeded();
+      }),
+      abort: vi.fn(),
+      terminalAttach: vi.fn(),
+      terminalInput: vi.fn(),
+      terminalResize: vi.fn(),
+      terminalDetach: vi.fn(),
+      terminalClose: vi.fn(),
+      markSideChannelAgent: vi.fn(),
+      health: () => ({ connected: true, open: true, stale: false }),
+      reconnect: vi.fn(),
+      close: vi.fn(),
+    };
+    const api: Partial<KimiWebApi> = {
+      getAuth: vi.fn(async () => ({
+        ready: true,
+        defaultModel: 'model-1',
+        managedProvider: null,
+      })),
+      getHealth: vi.fn(async () => ({ status: 'ok', uptimeSec: 1 })),
+      getMeta: vi.fn(async () => ({
+        serverVersion: '0.0.0',
+        serverId: 'server-1',
+        startedAt: '2026-01-01T00:00:00.000Z',
+        capabilities: {},
+        openInApps: [],
+        dangerousBypassAuth: false,
+        backend: 'v2',
+      })),
+      getConfig: vi.fn(async () => ({ providers: {}, defaultModel: 'model-1' })),
+      listModels: vi.fn(async () => []),
+      listProviders: vi.fn(async () => []),
+      listWorkspaces: vi.fn(async () => [
+        {
+          id: 'workspace-1',
+          root: '/workspace',
+          name: 'Workspace',
+          sessionCount: 1,
+        },
+      ]),
+      getFsHome: vi.fn(async () => ({ home: '/home/test', recentRoots: [] })),
+      listSessions: vi.fn(async () => ({ items: [session], hasMore: false })),
+      getSessionSnapshot,
+      getSessionStatus: vi.fn(async () => ({
+        model: 'model-1',
+        thinkingEffort: 'high',
+        permission: 'manual',
+        planMode: false,
+        swarmMode: false,
+        contextTokens: 0,
+        maxContextTokens: 0,
+        contextUsage: 0,
+      })),
+      getSessionGoal: vi.fn(async () => null),
+      getSessionWarnings: vi.fn(async () => []),
+      getGitStatus: vi.fn(async () => ({
+        branch: '',
+        ahead: 0,
+        behind: 0,
+        entries: {},
+        additions: 0,
+        deletions: 0,
+        pullRequest: null,
+      })),
+      listTasks: vi.fn(async () => []),
+      listSkills: vi.fn(async () => []),
+      listSkillsForWorkspace: vi.fn(async () => []),
+      getFileUrl: (fileId) => `file:${fileId}`,
+      connectEvents: vi.fn((nextHandlers) => {
+        handlers = nextHandlers;
+        return connection;
+      }),
+    };
+    for (const key of Object.keys(clientApiMock)) delete clientApiMock[key];
+    Object.assign(clientApiMock, api);
+
+    const { useKimiWebClient } = await import('../src/composables/useKimiWebClient');
+    const client = useKimiWebClient();
+    await client.load();
+
+    const staleRow = {
+      id: 'agent-stale',
+      sessionId,
+      kind: 'subagent' as const,
+      description: 'Finished without a terminal event',
+      status: 'running' as const,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      subagentPhase: 'working' as const,
+    };
+    const authoritativeSnapshot: AppSessionSnapshot = {
+      ...snapshot,
+      asOfSeq: 20,
+      session: { ...session, lastSeq: 20, status: 'idle' as const },
+      subagents: [
+        {
+          ...staleRow,
+          status: 'completed',
+          subagentPhase: 'completed',
+          completedAt: '2026-01-01T00:01:00.000Z',
+        },
+      ],
+    };
+
+    return {
+      sessionId,
+      client,
+      connection,
+      handlers: handlers!,
+      staleRow,
+      authoritativeSnapshot,
+      reconcileRequested,
+      resolveReconcileSnapshot,
+      seeded,
+    };
+  }
+
+  it('reconciles a stale foreground subagent row when the main turn ends', async () => {
+    const h = await setupReconcileHarness();
+    try {
+      h.handlers.onEvent(
+        { type: 'taskCreated', sessionId: h.sessionId, task: h.staleRow },
+        { sessionId: h.sessionId, seq: 11 },
+      );
+      expect(h.client.activeAppTasks.value.map((task) => task.id)).toEqual(['agent-stale']);
+
+      // Normal turn boundary: no reconnection, no resync — the turn-end hook
+      // alone must trigger the authoritative reconcile.
+      h.handlers.onEvent(
+        { type: 'turnActiveChanged', sessionId: h.sessionId, active: false, reason: 'completed' },
+        { sessionId: h.sessionId, seq: 12 },
+      );
+      await h.reconcileRequested;
+
+      h.resolveReconcileSnapshot(h.authoritativeSnapshot);
+      await h.seeded;
+      expect(h.client.activeAppTasks.value.map((task) => [task.id, task.status])).toEqual([
+        ['agent-stale', 'completed'],
+      ]);
+    } finally {
+      h.connection.close();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('reconciles a stale foreground subagent row on the lost-turn.ended fallback', async () => {
+    const h = await setupReconcileHarness();
+    try {
+      h.handlers.onEvent(
+        { type: 'turnActiveChanged', sessionId: h.sessionId, active: true },
+        { sessionId: h.sessionId, seq: 11 },
+      );
+      h.handlers.onEvent(
+        { type: 'taskCreated', sessionId: h.sessionId, task: h.staleRow },
+        { sessionId: h.sessionId, seq: 12 },
+      );
+      expect(h.client.activeAppTasks.value.map((task) => task.id)).toEqual(['agent-stale']);
+
+      // turn.ended never arrives; the quiet sessionWorkChanged fallback must
+      // request the same reconcile instead of only clearing working flags.
+      h.handlers.onEvent(
+        { type: 'sessionWorkChanged', sessionId: h.sessionId, busy: false, mainTurnActive: false },
+        { sessionId: h.sessionId, seq: 13 },
+      );
+      await h.reconcileRequested;
+
+      h.resolveReconcileSnapshot(h.authoritativeSnapshot);
+      await h.seeded;
+      expect(h.client.activeAppTasks.value.map((task) => [task.id, task.status])).toEqual([
+        ['agent-stale', 'completed'],
+      ]);
+    } finally {
+      h.connection.close();
       vi.unstubAllGlobals();
     }
   });

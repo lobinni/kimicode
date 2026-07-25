@@ -269,6 +269,15 @@ function toolArgSummary(name: string, args: unknown): string {
   return toolSummary(name, arg);
 }
 
+/** Statuses a bare progress frame must never downgrade back to 'running'. A
+ *  late/replayed subagent-scoped frame arriving after the lifecycle terminal
+ *  would otherwise resurrect the row (and its elapsed timer) permanently — no
+ *  later event corrects it. Explicit lifecycle events (`subagent.started` on a
+ *  resume) still re-open the row through their own projector cases. */
+function isTerminalSubagentStatus(status: AppTask['status'] | undefined): boolean {
+  return status === 'completed' || status === 'failed' || status === 'cancelled';
+}
+
 function projectSubagentProgress(
   state: SessionState,
   sessionId: string,
@@ -295,13 +304,15 @@ function projectSubagentProgress(
     // taskProgress to existing tasks — without this, the deltas are dropped and
     // the live detail stays blank until a non-text frame recreates the task.
     const previous = state.subagentMeta.get(subagentId);
-    const task = patchSubagent(state, sessionId, subagentId, {
-      status: 'running',
-      subagentPhase: 'working',
-      startedAt: previous?.startedAt ?? new Date().toISOString(),
-    });
     const out: AppEvent[] = [];
-    if (task) out.push({ type: 'taskCreated', sessionId, task });
+    if (!isTerminalSubagentStatus(previous?.status)) {
+      const task = patchSubagent(state, sessionId, subagentId, {
+        status: 'running',
+        subagentPhase: 'working',
+        startedAt: previous?.startedAt ?? new Date().toISOString(),
+      });
+      if (task) out.push({ type: 'taskCreated', sessionId, task });
+    }
     out.push({
       type: 'taskProgress',
       sessionId,
@@ -316,13 +327,15 @@ function projectSubagentProgress(
   const text = subagentProgressText(rawType, payload);
   if (text === null || text.length === 0) return [];
   const previous = state.subagentMeta.get(subagentId);
-  const task = patchSubagent(state, sessionId, subagentId, {
-    status: 'running',
-    subagentPhase: 'working',
-    startedAt: previous?.startedAt ?? new Date().toISOString(),
-  });
   const out: AppEvent[] = [];
-  if (task) out.push({ type: 'taskCreated', sessionId, task });
+  if (!isTerminalSubagentStatus(previous?.status)) {
+    const task = patchSubagent(state, sessionId, subagentId, {
+      status: 'running',
+      subagentPhase: 'working',
+      startedAt: previous?.startedAt ?? new Date().toISOString(),
+    });
+    if (task) out.push({ type: 'taskCreated', sessionId, task });
+  }
   out.push({ type: 'taskProgress', sessionId, taskId: subagentId, outputChunk: text, stream: 'stdout' });
   return out;
 }
@@ -514,7 +527,21 @@ export interface AgentProjector {
    * snapshot's `session.status` is the authoritative value.
    */
   seedInFlight(sessionId: string, turn: AppInFlightTurn): AppEvent[];
-  /** Reset all per-session state (call on re-subscribe / resync). */
+  /**
+   * Seed `subagentMeta` from a session snapshot's subagent roster (v2 sync).
+   * Call right after `reset` / `seedInFlight` so both the reducer's task rows
+   * and the projector's meta come from the SAME snapshot: without this a
+   * roster-completed row loses its terminal status here, and a late/replayed
+   * progress frame would resurrect it as `running`. `undefined` (older server
+   * omits the roster) is a no-op.
+   */
+  seedSubagents(sessionId: string, roster: AppTask[] | undefined): void;
+  /**
+   * Reset all per-session state (call on re-subscribe / resync). Terminal
+   * subagent meta is the one piece retained across the reset: with an older
+   * server (no roster) nothing re-seeds it, and a late progress frame would
+   * otherwise resurrect the preserved completed row as `running`.
+   */
   reset(sessionId: string): void;
   /**
    * Mark an agent id as a side-channel (e.g. BTW side chat) rather than a
@@ -538,7 +565,26 @@ export function createAgentProjector(): AgentProjector {
   }
 
   function reset(sessionId: string): void {
-    sessions.set(sessionId, createSessionState());
+    const previous = sessions.get(sessionId);
+    const fresh = createSessionState();
+    if (previous !== undefined) {
+      // Retain only TERMINAL subagent knowledge: roster-less servers cannot
+      // re-seed it, and it is exactly what keeps a late progress frame from
+      // resurrecting a finished row. Running entries are deliberately dropped
+      // — the roster (or the live stream) owns their re-creation.
+      for (const [id, task] of previous.subagentMeta) {
+        if (isTerminalSubagentStatus(task.status)) fresh.subagentMeta.set(id, task);
+      }
+    }
+    sessions.set(sessionId, fresh);
+  }
+
+  function seedSubagents(sessionId: string, roster: AppTask[] | undefined): void {
+    if (roster === undefined) return;
+    const s = getOrCreate(sessionId);
+    for (const task of roster) {
+      s.subagentMeta.set(task.id, { ...task });
+    }
   }
 
   function markSideChannelAgent(agentId: string): void {
@@ -1406,7 +1452,7 @@ export function createAgentProjector(): AgentProjector {
     return out;
   }
 
-  return { project, bindNextPromptId, seedInFlight, reset, markSideChannelAgent };
+  return { project, bindNextPromptId, seedInFlight, seedSubagents, reset, markSideChannelAgent };
 }
 
 // ---------------------------------------------------------------------------

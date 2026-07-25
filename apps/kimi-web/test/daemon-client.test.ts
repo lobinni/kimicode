@@ -176,6 +176,62 @@ describe('DaemonKimiWebApi.exportSession', () => {
   });
 });
 
+describe('DaemonKimiWebApi.getSessionSnapshot', () => {
+  const wireSnapshot = {
+    as_of_seq: 1,
+    epoch: 'epoch-1',
+    session: {
+      id: 'session-1',
+      title: 'Session',
+      created_at: '2026-01-01T00:00:00.000Z',
+      updated_at: '2026-01-01T00:00:00.000Z',
+      busy: false,
+      archived: false,
+      metadata: { cwd: '/workspace' },
+      agent_config: { model: 'model-1' },
+      usage: {
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_cost_usd: 0,
+        context_tokens: 0,
+        context_limit: 0,
+        turn_count: 0,
+      },
+      permission_rules: [],
+      message_count: 0,
+      last_seq: 1,
+    },
+    messages: { items: [], has_more: false },
+    in_flight_turn: null,
+    pending_approvals: [],
+    pending_questions: [],
+  };
+
+  beforeEach(() => {
+    vi.stubGlobal('location', { search: '' });
+    vi.stubGlobal('fetch', vi.fn());
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('distinguishes an omitted legacy roster from an authoritative empty roster', async () => {
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(envelope(wireSnapshot))
+      .mockResolvedValueOnce(envelope({ ...wireSnapshot, subagents: [] }));
+
+    const api = createApi();
+    const legacy = await api.getSessionSnapshot('session-1');
+    const current = await api.getSessionSnapshot('session-1');
+
+    expect(legacy.subagents).toBeUndefined();
+    expect(current.subagents).toEqual([]);
+  });
+});
+
 describe('DaemonKimiWebApi.getSessionGoal', () => {
   beforeEach(() => {
     vi.stubGlobal('fetch', vi.fn());
